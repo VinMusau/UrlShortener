@@ -1,24 +1,44 @@
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using UrlShortener.Models;
 
 var builder = WebApplication.CreateBuilder(args);
 
+builder.Services.AddProblemDetails();
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders =
+        ForwardedHeaders.XForwardedFor |
+        ForwardedHeaders.XForwardedProto |
+        ForwardedHeaders.XForwardedHost;
+});
+
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite("Data Source=shortener.db"));
 
 var app = builder.Build();
 
+app.UseForwardedHeaders();
+app.UseExceptionHandler();
+app.UseStatusCodePages();
+
+const int maxUrlLength = 2048;
 var reservedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "shorten", "stats" };
 var aliasPattern = new Regex("^[a-zA-Z0-9_-]{3,20}$", RegexOptions.Compiled);
 
 // 1. Create short URL (supports optional custom alias + collision retries)
-app.MapPost("/shorten", async (ShortenRequest request, AppDbContext db, HttpContext http) =>
+app.MapPost("/shorten", async (ShortenRequest request, AppDbContext db, HttpContext http, IConfiguration config) =>
 {
-    if (!Uri.TryCreate(request.Url, UriKind.Absolute, out _))
-        return Results.BadRequest(new { error = "Invalid URL format." });
+    if (!TryValidateHttpUrl(request.Url, maxUrlLength, out var normalizedUrl, out var urlError))
+    {
+        return Results.Problem(
+            title: "Invalid URL",
+            detail: urlError,
+            statusCode: StatusCodes.Status400BadRequest);
+    }
 
     // Handle optional custom alias
     if (!string.IsNullOrWhiteSpace(request.CustomAlias))
@@ -26,20 +46,28 @@ app.MapPost("/shorten", async (ShortenRequest request, AppDbContext db, HttpCont
         var alias = request.CustomAlias.Trim();
 
         if (!aliasPattern.IsMatch(alias) || reservedPaths.Contains(alias))
-            return Results.BadRequest(new { error = "Alias must be 3-20 alphanumeric/hyphen/underscore characters and not a reserved route." });
+        {
+            return Results.Problem(
+                title: "Invalid custom alias",
+                detail: "Alias must be 3-20 alphanumeric/hyphen/underscore characters and not a reserved route.",
+                statusCode: StatusCodes.Status400BadRequest);
+        }
 
-        var entry = new ShortUrl { OriginalUrl = request.Url, Code = alias };
+        var entry = new ShortUrl { OriginalUrl = normalizedUrl, Code = alias };
         db.ShortUrls.Add(entry);
 
         try
         {
             await db.SaveChangesAsync();
-            var customResult = $"{http.Request.Scheme}://{http.Request.Host}/{alias}";
+            var customResult = BuildShortUrl(http, config, alias);
             return Results.Created($"/{alias}", new { shortUrl = customResult, code = alias });
         }
         catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
         {
-            return Results.Conflict(new { error = $"The alias '{alias}' is already in use." });
+            return Results.Problem(
+                title: "Alias conflict",
+                detail: $"The alias '{alias}' is already in use.",
+                statusCode: StatusCodes.Status409Conflict);
         }
     }
 
@@ -50,13 +78,13 @@ app.MapPost("/shorten", async (ShortenRequest request, AppDbContext db, HttpCont
     for (int attempt = 1; attempt <= maxRetries; attempt++)
     {
         var code = RandomNumberGenerator.GetString(chars, 6);
-        var entry = new ShortUrl { OriginalUrl = request.Url, Code = code };
+        var entry = new ShortUrl { OriginalUrl = normalizedUrl, Code = code };
         db.ShortUrls.Add(entry);
 
         try
         {
             await db.SaveChangesAsync();
-            var generatedResult = $"{http.Request.Scheme}://{http.Request.Host}/{code}";
+            var generatedResult = BuildShortUrl(http, config, code);
             return Results.Created($"/{code}", new { shortUrl = generatedResult, code });
         }
         catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
@@ -66,7 +94,10 @@ app.MapPost("/shorten", async (ShortenRequest request, AppDbContext db, HttpCont
         }
     }
 
-    return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    return Results.Problem(
+        title: "Short code generation failed",
+        detail: "Could not generate a unique short code. Please try again.",
+        statusCode: StatusCodes.Status503ServiceUnavailable);
 });
 
 // 2. Redirect and atomically increment click counter
@@ -78,7 +109,12 @@ app.MapGet("/{code}", async (string code, AppDbContext db) =>
         .FirstOrDefaultAsync();
 
     if (originalUrl is null)
-        return Results.NotFound();
+    {
+        return Results.Problem(
+            title: "Short URL not found",
+            detail: $"No short URL exists for code '{code}'.",
+            statusCode: StatusCodes.Status404NotFound);
+    }
 
     // Single atomic UPDATE statement in SQLite (avoids lost updates under concurrent clicks)
     await db.ShortUrls
@@ -106,12 +142,60 @@ app.MapGet("/stats/{code}", async (string code, AppDbContext db) =>
         })
         .FirstOrDefaultAsync();
 
-    return stats is not null ? Results.Ok(stats) : Results.NotFound();
+    return stats is not null
+        ? Results.Ok(stats)
+        : Results.Problem(
+            title: "Short URL not found",
+            detail: $"No short URL exists for code '{code}'.",
+            statusCode: StatusCodes.Status404NotFound);
 });
 
 app.Run();
 
+static bool TryValidateHttpUrl(string? rawUrl, int maxLength, out string normalizedUrl, out string error)
+{
+    normalizedUrl = string.Empty;
+
+    if (string.IsNullOrWhiteSpace(rawUrl))
+    {
+        error = "URL is required.";
+        return false;
+    }
+
+    var trimmed = rawUrl.Trim();
+    if (trimmed.Length > maxLength)
+    {
+        error = $"URL must not exceed {maxLength} characters.";
+        return false;
+    }
+
+    if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+        (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+        string.IsNullOrWhiteSpace(uri.Host))
+    {
+        error = "URL must be a valid absolute HTTP or HTTPS URL.";
+        return false;
+    }
+
+    normalizedUrl = trimmed;
+    error = string.Empty;
+    return true;
+}
+
+static string BuildShortUrl(HttpContext http, IConfiguration config, string code)
+{
+    var configuredBaseUrl = config["BaseUrl"];
+    if (!string.IsNullOrWhiteSpace(configuredBaseUrl) &&
+        Uri.TryCreate(configuredBaseUrl.Trim(), UriKind.Absolute, out var baseUri) &&
+        (baseUri.Scheme == Uri.UriSchemeHttp || baseUri.Scheme == Uri.UriSchemeHttps))
+    {
+        return $"{baseUri.AbsoluteUri.TrimEnd('/')}/{code}";
+    }
+
+    return $"{http.Request.Scheme}://{http.Request.Host}/{code}";
+}
+
 static bool IsUniqueConstraintViolation(DbUpdateException ex) =>
     ex.InnerException is SqliteException { SqliteExtendedErrorCode: 2067 }; // SQLITE_CONSTRAINT_UNIQUE
 
-public record ShortenRequest(string Url, string? CustomAlias = null);
+public record ShortenRequest(string? Url, string? CustomAlias = null);
