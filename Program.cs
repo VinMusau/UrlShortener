@@ -1,8 +1,12 @@
+using System.Data;
+using System.Data.Common;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Storage;
 using UrlShortener.Models;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -16,10 +20,27 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
         ForwardedHeaders.XForwardedHost;
 });
 
-builder.Services.AddDbContext<AppDbContext>(options =>
-    options.UseSqlite("Data Source=shortener.db"));
+var configuredConnectionString = builder.Configuration.GetConnectionString("DefaultConnection");
+var connectionString = string.IsNullOrWhiteSpace(configuredConnectionString)
+    ? "Data Source=shortener.db"
+    : configuredConnectionString;
+
+builder.Services.AddSingleton<SqlitePragmaInterceptor>();
+builder.Services.AddDbContext<AppDbContext>((sp, options) =>
+    options.UseSqlite(connectionString, sqlite => sqlite.CommandTimeout(5))
+           .AddInterceptors(sp.GetRequiredService<SqlitePragmaInterceptor>()));
 
 var app = builder.Build();
+
+// Enable SQLite WAL mode once at startup for improved read/write concurrency
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    if (db.Database.IsSqlite())
+    {
+        await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;");
+    }
+}
 
 app.UseForwardedHeaders();
 app.UseExceptionHandler();
@@ -100,13 +121,34 @@ app.MapPost("/shorten", async (ShortenRequest request, AppDbContext db, HttpCont
         statusCode: StatusCodes.Status503ServiceUnavailable);
 });
 
-// 2. Redirect and atomically increment click counter
-app.MapGet("/{code}", async (string code, AppDbContext db) =>
+// 2. Redirect and atomically increment click counter in a single round-trip
+app.MapGet("/{code}", async (string code, AppDbContext db, CancellationToken ct) =>
 {
-    var originalUrl = await db.ShortUrls
-        .Where(u => u.Code == code)
-        .Select(u => u.OriginalUrl)
-        .FirstOrDefaultAsync();
+    var connection = db.Database.GetDbConnection();
+    if (connection.State != ConnectionState.Open)
+        await db.Database.OpenConnectionAsync(ct);
+
+    await using var command = connection.CreateCommand();
+    command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction();
+    command.CommandText = """
+        UPDATE ShortUrls
+        SET ClickCount = ClickCount + 1,
+            LastAccessedAtUtc = @now
+        WHERE Code = @code
+        RETURNING OriginalUrl;
+        """;
+
+    var nowParam = command.CreateParameter();
+    nowParam.ParameterName = "@now";
+    nowParam.Value = DateTime.UtcNow;
+    command.Parameters.Add(nowParam);
+
+    var codeParam = command.CreateParameter();
+    codeParam.ParameterName = "@code";
+    codeParam.Value = code;
+    command.Parameters.Add(codeParam);
+
+    var originalUrl = await command.ExecuteScalarAsync(ct) as string;
 
     if (originalUrl is null)
     {
@@ -115,13 +157,6 @@ app.MapGet("/{code}", async (string code, AppDbContext db) =>
             detail: $"No short URL exists for code '{code}'.",
             statusCode: StatusCodes.Status404NotFound);
     }
-
-    // Single atomic UPDATE statement in SQLite (avoids lost updates under concurrent clicks)
-    await db.ShortUrls
-        .Where(u => u.Code == code)
-        .ExecuteUpdateAsync(setters => setters
-            .SetProperty(u => u.ClickCount, u => u.ClickCount + 1)
-            .SetProperty(u => u.LastAccessedAtUtc, DateTime.UtcNow));
 
     return Results.Redirect(originalUrl);
 });
@@ -199,3 +234,28 @@ static bool IsUniqueConstraintViolation(DbUpdateException ex) =>
     ex.InnerException is SqliteException { SqliteExtendedErrorCode: 2067 }; // SQLITE_CONSTRAINT_UNIQUE
 
 public record ShortenRequest(string? Url, string? CustomAlias = null);
+
+/// <summary>
+/// Configures per-connection SQLite PRAGMA settings whenever EF Core opens a connection.
+/// </summary>
+sealed class SqlitePragmaInterceptor : DbConnectionInterceptor
+{
+    private const string PragmaSql = "PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;";
+
+    public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = PragmaSql;
+        command.ExecuteNonQuery();
+    }
+
+    public override async Task ConnectionOpenedAsync(
+        DbConnection connection,
+        ConnectionEndEventData eventData,
+        CancellationToken cancellationToken = default)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = PragmaSql;
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+}
