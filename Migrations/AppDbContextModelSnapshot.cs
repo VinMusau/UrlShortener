@@ -28,6 +28,7 @@ namespace UrlShortener.Migrations
 
                     b.Property<string>("Code")
                         .IsRequired()
+                        .HasMaxLength(20)
                         .HasColumnType("TEXT");
 
                     b.Property<DateTime>("CreatedAtUtc")
@@ -38,6 +39,7 @@ namespace UrlShortener.Migrations
 
                     b.Property<string>("OriginalUrl")
                         .IsRequired()
+                        .HasMaxLength(2048)
                         .HasColumnType("TEXT");
 
                     b.HasKey("Id");
