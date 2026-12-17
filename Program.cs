@@ -2,6 +2,7 @@ using System.Data;
 using System.Data.Common;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -11,6 +12,7 @@ using UrlShortener.Models;
 
 var builder = WebApplication.CreateBuilder(args);
 
+builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
@@ -46,16 +48,25 @@ app.UseForwardedHeaders();
 app.UseExceptionHandler();
 app.UseStatusCodePages();
 
+if (app.Environment.IsDevelopment())
+{
+    app.MapOpenApi();
+}
+
 const int maxUrlLength = 2048;
-var reservedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "shorten", "stats" };
-var aliasPattern = new Regex("^[a-zA-Z0-9_-]{3,20}$", RegexOptions.Compiled);
+var reservedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "shorten", "stats", "openapi" };
 
 // 1. Create short URL (supports optional custom alias + collision retries)
-app.MapPost("/shorten", async (ShortenRequest request, AppDbContext db, HttpContext http, IConfiguration config) =>
+app.MapPost("/shorten", async Task<Results<Created<ShortenResponse>, ProblemHttpResult>> (
+    ShortenRequest request,
+    AppDbContext db,
+    HttpContext http,
+    IConfiguration config,
+    CancellationToken ct) =>
 {
     if (!TryValidateHttpUrl(request.Url, maxUrlLength, out var normalizedUrl, out var urlError))
     {
-        return Results.Problem(
+        return TypedResults.Problem(
             title: "Invalid URL",
             detail: urlError,
             statusCode: StatusCodes.Status400BadRequest);
@@ -66,30 +77,21 @@ app.MapPost("/shorten", async (ShortenRequest request, AppDbContext db, HttpCont
     {
         var alias = request.CustomAlias.Trim();
 
-        if (!aliasPattern.IsMatch(alias) || reservedPaths.Contains(alias))
+        if (!AliasValidation.Pattern().IsMatch(alias) || reservedPaths.Contains(alias))
         {
-            return Results.Problem(
+            return TypedResults.Problem(
                 title: "Invalid custom alias",
                 detail: "Alias must be 3-20 alphanumeric/hyphen/underscore characters and not a reserved route.",
                 statusCode: StatusCodes.Status400BadRequest);
         }
 
-        var entry = new ShortUrl { OriginalUrl = normalizedUrl, Code = alias };
-        db.ShortUrls.Add(entry);
-
-        try
-        {
-            await db.SaveChangesAsync();
-            var customResult = BuildShortUrl(http, config, alias);
-            return Results.Created($"/{alias}", new { shortUrl = customResult, code = alias });
-        }
-        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
-        {
-            return Results.Problem(
+        var created = await TryCreateShortUrlAsync(db, http, config, normalizedUrl, alias, ct);
+        return created is not null
+            ? created
+            : TypedResults.Problem(
                 title: "Alias conflict",
                 detail: $"The alias '{alias}' is already in use.",
                 statusCode: StatusCodes.Status409Conflict);
-        }
     }
 
     // Auto-generate 6-char code with up to 5 collision retries
@@ -99,30 +101,29 @@ app.MapPost("/shorten", async (ShortenRequest request, AppDbContext db, HttpCont
     for (int attempt = 1; attempt <= maxRetries; attempt++)
     {
         var code = RandomNumberGenerator.GetString(chars, 6);
-        var entry = new ShortUrl { OriginalUrl = normalizedUrl, Code = code };
-        db.ShortUrls.Add(entry);
-
-        try
+        var created = await TryCreateShortUrlAsync(db, http, config, normalizedUrl, code, ct);
+        if (created is not null)
         {
-            await db.SaveChangesAsync();
-            var generatedResult = BuildShortUrl(http, config, code);
-            return Results.Created($"/{code}", new { shortUrl = generatedResult, code });
-        }
-        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
-        {
-            // Detach the collided entity so the next iteration starts with a clean tracker
-            db.Entry(entry).State = EntityState.Detached;
+            return created;
         }
     }
 
-    return Results.Problem(
+    return TypedResults.Problem(
         title: "Short code generation failed",
         detail: "Could not generate a unique short code. Please try again.",
         statusCode: StatusCodes.Status503ServiceUnavailable);
-});
+})
+.WithName("ShortenUrl")
+.WithSummary("Create a short URL")
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status409Conflict)
+.ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
 // 2. Redirect and atomically increment click counter in a single round-trip
-app.MapGet("/{code}", async (string code, AppDbContext db, CancellationToken ct) =>
+app.MapGet("/{code}", async Task<Results<RedirectHttpResult, ProblemHttpResult>> (
+    string code,
+    AppDbContext db,
+    CancellationToken ct) =>
 {
     var connection = db.Database.GetDbConnection();
     if (connection.State != ConnectionState.Open)
@@ -152,40 +153,73 @@ app.MapGet("/{code}", async (string code, AppDbContext db, CancellationToken ct)
 
     if (originalUrl is null)
     {
-        return Results.Problem(
+        return TypedResults.Problem(
             title: "Short URL not found",
             detail: $"No short URL exists for code '{code}'.",
             statusCode: StatusCodes.Status404NotFound);
     }
 
-    return Results.Redirect(originalUrl);
-});
+    return TypedResults.Redirect(originalUrl);
+})
+.WithName("RedirectShortUrl")
+.WithSummary("Redirect to the original URL and record a click")
+.Produces(StatusCodes.Status302Found)
+.ProducesProblem(StatusCodes.Status404NotFound);
 
 // 3. View click statistics for a short URL
-app.MapGet("/stats/{code}", async (string code, AppDbContext db) =>
+app.MapGet("/stats/{code}", async Task<Results<Ok<UrlStatsResponse>, ProblemHttpResult>> (
+    string code,
+    AppDbContext db,
+    CancellationToken ct) =>
 {
     var stats = await db.ShortUrls
         .AsNoTracking()
         .Where(u => u.Code == code)
-        .Select(u => new
-        {
+        .Select(u => new UrlStatsResponse(
             u.Code,
             u.OriginalUrl,
             u.ClickCount,
             u.CreatedAtUtc,
-            u.LastAccessedAtUtc
-        })
-        .FirstOrDefaultAsync();
+            u.LastAccessedAtUtc))
+        .FirstOrDefaultAsync(ct);
 
     return stats is not null
-        ? Results.Ok(stats)
-        : Results.Problem(
+        ? TypedResults.Ok(stats)
+        : TypedResults.Problem(
             title: "Short URL not found",
             detail: $"No short URL exists for code '{code}'.",
             statusCode: StatusCodes.Status404NotFound);
-});
+})
+.WithName("GetShortUrlStats")
+.WithSummary("Retrieve click statistics for a short URL")
+.ProducesProblem(StatusCodes.Status404NotFound);
 
 app.Run();
+
+static async Task<Created<ShortenResponse>?> TryCreateShortUrlAsync(
+    AppDbContext db,
+    HttpContext http,
+    IConfiguration config,
+    string originalUrl,
+    string code,
+    CancellationToken ct)
+{
+    var entry = new ShortUrl { OriginalUrl = originalUrl, Code = code };
+    db.ShortUrls.Add(entry);
+
+    try
+    {
+        await db.SaveChangesAsync(ct);
+        var shortUrl = BuildShortUrl(http, config, code);
+        return TypedResults.Created($"/{code}", new ShortenResponse(shortUrl, code));
+    }
+    catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
+    {
+        // Detach the collided entity so subsequent retries start with a clean tracker
+        db.Entry(entry).State = EntityState.Detached;
+        return null;
+    }
+}
 
 static bool TryValidateHttpUrl(string? rawUrl, int maxLength, out string normalizedUrl, out string error)
 {
@@ -234,6 +268,14 @@ static bool IsUniqueConstraintViolation(DbUpdateException ex) =>
     ex.InnerException is SqliteException { SqliteExtendedErrorCode: 2067 }; // SQLITE_CONSTRAINT_UNIQUE
 
 public record ShortenRequest(string? Url, string? CustomAlias = null);
+public record ShortenResponse(string ShortUrl, string Code);
+public record UrlStatsResponse(string Code, string OriginalUrl, int ClickCount, DateTime CreatedAtUtc, DateTime? LastAccessedAtUtc);
+
+static partial class AliasValidation
+{
+    [GeneratedRegex("^[a-zA-Z0-9_-]{3,20}$")]
+    public static partial Regex Pattern();
+}
 
 /// <summary>
 /// Configures per-connection SQLite PRAGMA settings whenever EF Core opens a connection.
