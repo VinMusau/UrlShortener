@@ -44,7 +44,7 @@ dotnet ef database update
 dotnet run
 ```
 
-The API starts on the local port configured in `Properties/launchSettings.json` (typically `http://localhost:5000` or `http://localhost:5xxx`).
+The API starts on the local port configured in `Properties/launchSettings.json` (`http://localhost:5130` for the `http` profile, or `https://localhost:7265` and `http://localhost:5130` for the `https` profile).
 
 ## API Endpoints
 
@@ -75,7 +75,7 @@ Creates a shortened URL using an automatically generated code or a user-provided
 
 - Must contain between 3 and 20 characters.
 - Only alphanumeric characters (`a-z`, `A-Z`, `0-9`), hyphens (`-`), and underscores (`_`) are allowed.
-- Cannot collide with reserved routes (`shorten`, `stats`).
+- Cannot collide with reserved routes (`shorten`, `stats`, `openapi`).
 - Must be unique.
 
 **Responses:**
@@ -90,7 +90,7 @@ Creates a shortened URL using an automatically generated code or a user-provided
 
 ```json
 {
-  "shortUrl": "http://localhost:5000/abc123",
+  "shortUrl": "http://localhost:5130/abc123",
   "code": "abc123"
 }
 ```
