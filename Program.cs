@@ -2,12 +2,15 @@ using System.Data;
 using System.Data.Common;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Options;
 using UrlShortener.Models;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -22,15 +25,60 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
         ForwardedHeaders.XForwardedHost;
 });
 
-var configuredConnectionString = builder.Configuration.GetConnectionString("DefaultConnection");
-var connectionString = string.IsNullOrWhiteSpace(configuredConnectionString)
-    ? "Data Source=shortener.db"
-    : configuredConnectionString;
-
 builder.Services.AddSingleton<SqlitePragmaInterceptor>();
 builder.Services.AddDbContext<AppDbContext>((sp, options) =>
+{
+    var config = sp.GetRequiredService<IConfiguration>();
+    var configuredConnectionString = config.GetConnectionString("DefaultConnection");
+    var connectionString = string.IsNullOrWhiteSpace(configuredConnectionString)
+        ? "Data Source=shortener.db"
+        : configuredConnectionString;
+
     options.UseSqlite(connectionString, sqlite => sqlite.CommandTimeout(5))
-           .AddInterceptors(sp.GetRequiredService<SqlitePragmaInterceptor>()));
+           .AddInterceptors(sp.GetRequiredService<SqlitePragmaInterceptor>());
+});
+
+builder.Services.Configure<RateLimitingOptions>(builder.Configuration.GetSection("RateLimiting"));
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, cancellationToken) =>
+    {
+        var problemDetailsService = context.HttpContext.RequestServices.GetService<IProblemDetailsService>();
+        if (problemDetailsService is not null)
+        {
+            await problemDetailsService.TryWriteAsync(new ProblemDetailsContext
+            {
+                HttpContext = context.HttpContext,
+                ProblemDetails =
+                {
+                    Title = "Too many requests",
+                    Detail = "Rate limit exceeded. Please try again later.",
+                    Status = StatusCodes.Status429TooManyRequests
+                }
+            });
+        }
+    };
+
+    options.AddPolicy("shorten", httpContext =>
+    {
+        var settings = httpContext.RequestServices
+            .GetRequiredService<IOptions<RateLimitingOptions>>().Value;
+        var clientKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: clientKey,
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = settings.PermitLimit > 0 ? settings.PermitLimit : 30,
+                Window = TimeSpan.FromSeconds(settings.WindowSeconds > 0 ? settings.WindowSeconds : 60),
+                QueueLimit = 0
+            });
+    });
+});
+
+builder.Services.AddHealthChecks()
+    .AddCheck<SqliteHealthCheck>("sqlite");
 
 var app = builder.Build();
 
@@ -47,6 +95,7 @@ using (var scope = app.Services.CreateScope())
 app.UseForwardedHeaders();
 app.UseExceptionHandler();
 app.UseStatusCodePages();
+app.UseRateLimiter();
 
 if (app.Environment.IsDevelopment())
 {
@@ -54,9 +103,11 @@ if (app.Environment.IsDevelopment())
 }
 
 const int maxUrlLength = 2048;
-var reservedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "shorten", "stats", "openapi" };
+var reservedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "shorten", "stats", "openapi", "health" };
 
-// 1. Create short URL (supports optional custom alias + collision retries)
+app.MapHealthChecks("/health");
+
+// 1. Create short URL (supports optional custom alias, expiration, rate limiting + collision retries)
 app.MapPost("/shorten", async Task<Results<Created<ShortenResponse>, ProblemHttpResult>> (
     ShortenRequest request,
     AppDbContext db,
@@ -72,6 +123,19 @@ app.MapPost("/shorten", async Task<Results<Created<ShortenResponse>, ProblemHttp
             statusCode: StatusCodes.Status400BadRequest);
     }
 
+    DateTime? expiresAtUtc = null;
+    if (request.ExpiresAtUtc is not null)
+    {
+        expiresAtUtc = request.ExpiresAtUtc.Value.ToUniversalTime();
+        if (expiresAtUtc <= DateTime.UtcNow)
+        {
+            return TypedResults.Problem(
+                title: "Invalid expiration",
+                detail: "Expiration timestamp must be in the future.",
+                statusCode: StatusCodes.Status400BadRequest);
+        }
+    }
+
     // Handle optional custom alias
     if (!string.IsNullOrWhiteSpace(request.CustomAlias))
     {
@@ -85,7 +149,7 @@ app.MapPost("/shorten", async Task<Results<Created<ShortenResponse>, ProblemHttp
                 statusCode: StatusCodes.Status400BadRequest);
         }
 
-        var created = await TryCreateShortUrlAsync(db, http, config, normalizedUrl, alias, ct);
+        var created = await TryCreateShortUrlAsync(db, http, config, normalizedUrl, alias, expiresAtUtc, ct);
         return created is not null
             ? created
             : TypedResults.Problem(
@@ -101,7 +165,7 @@ app.MapPost("/shorten", async Task<Results<Created<ShortenResponse>, ProblemHttp
     for (int attempt = 1; attempt <= maxRetries; attempt++)
     {
         var code = RandomNumberGenerator.GetString(chars, 6);
-        var created = await TryCreateShortUrlAsync(db, http, config, normalizedUrl, code, ct);
+        var created = await TryCreateShortUrlAsync(db, http, config, normalizedUrl, code, expiresAtUtc, ct);
         if (created is not null)
         {
             return created;
@@ -113,10 +177,12 @@ app.MapPost("/shorten", async Task<Results<Created<ShortenResponse>, ProblemHttp
         detail: "Could not generate a unique short code. Please try again.",
         statusCode: StatusCodes.Status503ServiceUnavailable);
 })
+.RequireRateLimiting("shorten")
 .WithName("ShortenUrl")
 .WithSummary("Create a short URL")
 .ProducesProblem(StatusCodes.Status400BadRequest)
 .ProducesProblem(StatusCodes.Status409Conflict)
+.ProducesProblem(StatusCodes.Status429TooManyRequests)
 .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
 // 2. Redirect and atomically increment click counter in a single round-trip
@@ -136,6 +202,7 @@ app.MapGet("/{code}", async Task<Results<RedirectHttpResult, ProblemHttpResult>>
         SET ClickCount = ClickCount + 1,
             LastAccessedAtUtc = @now
         WHERE Code = @code
+          AND (ExpiresAtUtc IS NULL OR ExpiresAtUtc > @now)
         RETURNING OriginalUrl;
         """;
 
@@ -155,7 +222,7 @@ app.MapGet("/{code}", async Task<Results<RedirectHttpResult, ProblemHttpResult>>
     {
         return TypedResults.Problem(
             title: "Short URL not found",
-            detail: $"No short URL exists for code '{code}'.",
+            detail: $"No active short URL exists for code '{code}'.",
             statusCode: StatusCodes.Status404NotFound);
     }
 
@@ -180,7 +247,8 @@ app.MapGet("/stats/{code}", async Task<Results<Ok<UrlStatsResponse>, ProblemHttp
             u.OriginalUrl,
             u.ClickCount,
             u.CreatedAtUtc,
-            u.LastAccessedAtUtc))
+            u.LastAccessedAtUtc,
+            u.ExpiresAtUtc))
         .FirstOrDefaultAsync(ct);
 
     return stats is not null
@@ -194,6 +262,27 @@ app.MapGet("/stats/{code}", async Task<Results<Ok<UrlStatsResponse>, ProblemHttp
 .WithSummary("Retrieve click statistics for a short URL")
 .ProducesProblem(StatusCodes.Status404NotFound);
 
+// 4. Delete a short URL
+app.MapDelete("/{code}", async Task<Results<NoContent, ProblemHttpResult>> (
+    string code,
+    AppDbContext db,
+    CancellationToken ct) =>
+{
+    var deletedCount = await db.ShortUrls
+        .Where(u => u.Code == code)
+        .ExecuteDeleteAsync(ct);
+
+    return deletedCount > 0
+        ? TypedResults.NoContent()
+        : TypedResults.Problem(
+            title: "Short URL not found",
+            detail: $"No short URL exists for code '{code}'.",
+            statusCode: StatusCodes.Status404NotFound);
+})
+.WithName("DeleteShortUrl")
+.WithSummary("Delete a short URL")
+.ProducesProblem(StatusCodes.Status404NotFound);
+
 app.Run();
 
 static async Task<Created<ShortenResponse>?> TryCreateShortUrlAsync(
@@ -202,16 +291,22 @@ static async Task<Created<ShortenResponse>?> TryCreateShortUrlAsync(
     IConfiguration config,
     string originalUrl,
     string code,
+    DateTime? expiresAtUtc,
     CancellationToken ct)
 {
-    var entry = new ShortUrl { OriginalUrl = originalUrl, Code = code };
+    var entry = new ShortUrl
+    {
+        OriginalUrl = originalUrl,
+        Code = code,
+        ExpiresAtUtc = expiresAtUtc
+    };
     db.ShortUrls.Add(entry);
 
     try
     {
         await db.SaveChangesAsync(ct);
         var shortUrl = BuildShortUrl(http, config, code);
-        return TypedResults.Created($"/{code}", new ShortenResponse(shortUrl, code));
+        return TypedResults.Created($"/{code}", new ShortenResponse(shortUrl, code, expiresAtUtc));
     }
     catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
     {
@@ -267,14 +362,43 @@ static string BuildShortUrl(HttpContext http, IConfiguration config, string code
 static bool IsUniqueConstraintViolation(DbUpdateException ex) =>
     ex.InnerException is SqliteException { SqliteExtendedErrorCode: 2067 }; // SQLITE_CONSTRAINT_UNIQUE
 
-public record ShortenRequest(string? Url, string? CustomAlias = null);
-public record ShortenResponse(string ShortUrl, string Code);
-public record UrlStatsResponse(string Code, string OriginalUrl, int ClickCount, DateTime CreatedAtUtc, DateTime? LastAccessedAtUtc);
+public partial class Program;
+
+public record ShortenRequest(string? Url, string? CustomAlias = null, DateTime? ExpiresAtUtc = null);
+public record ShortenResponse(string ShortUrl, string Code, DateTime? ExpiresAtUtc = null);
+public record UrlStatsResponse(
+    string Code,
+    string OriginalUrl,
+    int ClickCount,
+    DateTime CreatedAtUtc,
+    DateTime? LastAccessedAtUtc,
+    DateTime? ExpiresAtUtc);
+
+public sealed class RateLimitingOptions
+{
+    public int PermitLimit { get; set; } = 30;
+    public int WindowSeconds { get; set; } = 60;
+}
 
 static partial class AliasValidation
 {
     [GeneratedRegex("^[a-zA-Z0-9_-]{3,20}$")]
     public static partial Regex Pattern();
+}
+
+/// <summary>
+/// Verifies database connectivity for the /health endpoint.
+/// </summary>
+sealed class SqliteHealthCheck(AppDbContext db) : IHealthCheck
+{
+    public async Task<HealthCheckResult> CheckHealthAsync(
+        HealthCheckContext context,
+        CancellationToken cancellationToken = default)
+    {
+        return await db.Database.CanConnectAsync(cancellationToken)
+            ? HealthCheckResult.Healthy()
+            : HealthCheckResult.Unhealthy("Cannot connect to the SQLite database.");
+    }
 }
 
 /// <summary>
