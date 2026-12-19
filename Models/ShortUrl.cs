@@ -15,4 +15,5 @@ public class ShortUrl
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public int ClickCount { get; set; } = 0;
     public DateTime? LastAccessedAtUtc { get; set; }
+    public DateTime? ExpiresAtUtc { get; set; }
 }
